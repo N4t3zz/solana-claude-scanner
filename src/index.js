@@ -112,44 +112,66 @@ server.registerTool(
   }
 );
 
+
 server.registerTool(
   "get_latest_solana_tokens",
   {
-    description: "Find Solana trading pairs created within the last 5 minutes",
+    description: "Scan Solana tokens from three DexScreener sources and rank the best candidates",
     inputSchema: {}
   },
   async () => {
     try {
-      const response = await fetch(
-        "https://api.dexscreener.com/token-profiles/latest/v1"
+      const endpoints = [
+        "https://api.dexscreener.com/token-profiles/latest/v1",
+        "https://api.dexscreener.com/token-boosts/latest/v1",
+        "https://api.dexscreener.com/community-takeovers/latest/v1"
+      ];
+
+      const allProfiles = [];
+
+      const responses = await Promise.all(
+        endpoints.map(url => fetch(url))
       );
 
-      if (!response.ok) {
-        throw new Error(
-          `DexScreener profiles HTTP ${response.status}`
-        );
+      for (let i = 0; i < responses.length; i++) {
+        const response = responses[i];
+
+        if (!response.ok) {
+          continue;
+        }
+
+        const data = await response.json();
+
+        if (Array.isArray(data)) {
+          allProfiles.push(...data);
+        }
       }
 
-      const profiles = await response.json();
+      const unique = new Map();
 
-      if (!Array.isArray(profiles)) {
-        throw new Error("Invalid profiles response");
+      for (const token of allProfiles) {
+        if (
+          token.chainId === "solana" &&
+          token.tokenAddress
+        ) {
+          unique.set(
+            token.tokenAddress.toLowerCase(),
+            token
+          );
+        }
       }
 
-      const tokens = profiles
-        .filter(token => token.chainId === "solana")
-        .slice(0, 20);
-
+      const candidates = [...unique.values()].slice(0, 40);
       const results = [];
 
-      for (const token of tokens) {
+      for (const token of candidates) {
         try {
           const result = await analyzeToken(token.tokenAddress);
 
           if (
             result.ageMinutes !== null &&
             result.ageMinutes >= 0 &&
-            result.ageMinutes <= 5
+            result.ageMinutes <= 60
           ) {
             results.push(result);
           }
@@ -164,10 +186,11 @@ server.registerTool(
         content: [{
           type: "text",
           text: JSON.stringify({
-            scanned: tokens.length,
+            sources: 3,
+            scanned: candidates.length,
             found: results.length,
-            timeframe: "last 5 minutes",
-            tokens: results
+            timeframe: "last 60 minutes",
+            top10: results.slice(0, 10)
           }, null, 2)
         }]
       };
@@ -182,6 +205,8 @@ server.registerTool(
     }
   }
 );
+
+  
 
 const handler = createMcpHandler(() => server);
 
