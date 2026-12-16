@@ -1,4 +1,6 @@
 
+
 name = "solana-claude-scanner"
 main = "src/index.js"
 compatibility_date = "2026-12-16"
+compatibility_flags = ["nodejs_compat"]
