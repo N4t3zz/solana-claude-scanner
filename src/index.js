@@ -143,9 +143,10 @@ server.registerTool(
         const data = await response.json();
 
         if (Array.isArray(data)) {
-          allProfiles.push(...data);
-        }
-      }
+  allProfiles.push(...data);
+} else if (data && typeof data === "object") {
+  allProfiles.push(data);
+}
 
       const unique = new Map();
 
