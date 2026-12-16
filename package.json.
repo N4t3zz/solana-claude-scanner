@@ -14,3 +14,18 @@
     "wrangler": "^4.0.0"
   }
 }
+
+
+{
+  "name": "solana-claude-scanner",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "agents": "^0.20.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
