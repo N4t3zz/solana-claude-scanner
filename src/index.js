@@ -8,7 +8,6 @@ const server = new McpServer({
   version: "1.0.0"
 });
 
-
 async function analyzeToken(address) {
   const response = await fetch(
     `https://api.dexscreener.com/token-pairs/v1/solana/${address}`
@@ -82,3 +81,112 @@ async function analyzeToken(address) {
     signal
   };
 }
+
+server.registerTool(
+  "analyze_token",
+  {
+    description: "Analyze a Solana token using DexScreener data",
+    inputSchema: {
+      address: z.string()
+    }
+  },
+  async ({ address }) => {
+    try {
+      const result = await analyzeToken(address);
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify(result, null, 2)
+        }]
+      };
+    } catch (error) {
+      return {
+        content: [{
+          type: "text",
+          text: `Error: ${error.message}`
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+server.registerTool(
+  "get_latest_solana_tokens",
+  {
+    description: "Find Solana trading pairs created within the last 5 minutes",
+    inputSchema: {}
+  },
+  async () => {
+    try {
+      const response = await fetch(
+        "https://api.dexscreener.com/token-profiles/latest/v1"
+      );
+
+      if (!response.ok) {
+        throw new Error(
+          `DexScreener profiles HTTP ${response.status}`
+        );
+      }
+
+      const profiles = await response.json();
+
+      if (!Array.isArray(profiles)) {
+        throw new Error("Invalid profiles response");
+      }
+
+      const tokens = profiles
+        .filter(token => token.chainId === "solana")
+        .slice(0, 20);
+
+      const results = [];
+
+      for (const token of tokens) {
+        try {
+          const result = await analyzeToken(token.tokenAddress);
+
+          if (
+            result.ageMinutes !== null &&
+            result.ageMinutes >= 0 &&
+            result.ageMinutes <= 5
+          ) {
+            results.push(result);
+          }
+        } catch (error) {
+          continue;
+        }
+      }
+
+      results.sort((a, b) => b.score - a.score);
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            scanned: tokens.length,
+            found: results.length,
+            timeframe: "last 5 minutes",
+            tokens: results
+          }, null, 2)
+        }]
+      };
+    } catch (error) {
+      return {
+        content: [{
+          type: "text",
+          text: `Scanner error: ${error.message}`
+        }],
+        isError: true
+      };
+    }
+  }
+);
+
+const handler = createMcpHandler(() => server);
+
+export default {
+  fetch(request, env, ctx) {
+    return handler(request, env, ctx);
+  }
+};
