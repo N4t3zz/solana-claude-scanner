@@ -13,25 +13,88 @@ const LIMITS = {
   volume5m: 2800,
   marketCap: 5900,
   transactions5m: 60,
-  volume24hToMarketCap: 1,
   top10Pct: 30,
   insidersPct: 10,
   bundlersPct: 20,
-  maxChange5m: 40,
   minChange5m: -30,
+  maxChange5m: 40,
   maxAgeMinutes: 60
 };
 
-async function getJson(url) {
-  const response = await fetch(url, {
-    headers: { "Accept": "application/json" }
+const MAX_CANDIDATES = 15;
+const REQUEST_DELAY_MS = 900;
+const MAX_RETRIES = 3;
+
+const sleep = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
+let requestQueue = Promise.resolve();
+let lastRequestAt = 0;
+
+async function queuedFetch(url) {
+  const task = requestQueue.then(async () => {
+    const elapsed = Date.now() - lastRequestAt;
+
+    if (elapsed < REQUEST_DELAY_MS) {
+      await sleep(REQUEST_DELAY_MS - elapsed);
+    }
+
+    lastRequestAt = Date.now();
+    return fetch(url, {
+      headers: { Accept: "application/json" }
+    });
   });
 
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
+  requestQueue = task.then(
+    () => undefined,
+    () => undefined
+  );
+
+  return task;
+}
+
+async function getJson(url) {
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    let response;
+
+    try {
+      response = await queuedFetch(url);
+    } catch (error) {
+      if (attempt === MAX_RETRIES) throw error;
+      await sleep(1000 * (attempt + 1));
+      continue;
+    }
+
+    if (response.status === 429) {
+      if (attempt === MAX_RETRIES) {
+        throw new Error("HTTP 429: rate limit after retries");
+      }
+
+      const retryAfter = Number(
+        response.headers.get("Retry-After")
+      );
+
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? retryAfter * 1000
+        : 2000 * Math.pow(2, attempt);
+
+      await sleep(Math.min(delay, 30000));
+      continue;
+    }
+
+    if (response.status >= 500 && attempt < MAX_RETRIES) {
+      await sleep(1500 * Math.pow(2, attempt));
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    return await response.json();
   }
 
-  return await response.json();
+  throw new Error("Request failed after retries");
 }
 
 async function getPairs(address) {
@@ -54,7 +117,11 @@ async function getRugCheckReport(address) {
   return await getJson(url);
 }
 
-function getNumber(value) {
+function numberOrNull(value) {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
@@ -68,57 +135,66 @@ function analyzeSecurity(report) {
       top10Pct: null,
       insidersPct: null,
       bundlersPct: null,
-      reasons: ["Brak danych TOP 10 holderów"]
+      insiderNetworksVerified: false,
+      reasons: [
+        "Brak danych TOP 10 holderów",
+        "Brak weryfikacji insiderów",
+        "Brak weryfikacji bundlerów"
+      ]
     };
   }
 
-  const holders = report.topHolders;
+  const holders = [...report.topHolders]
+    .sort((a, b) =>
+      (numberOrNull(b.pct) ?? -1) -
+      (numberOrNull(a.pct) ?? -1)
+    );
 
-  const top10Pct = holders
-    .slice(0, 10)
-    .reduce((sum, holder) => {
-      return sum + (getNumber(holder.pct) ?? 0);
-    }, 0);
+  const top10 = holders.slice(0, 10);
+
+  const top10Pct = top10.reduce(
+    (sum, holder) =>
+      sum + (numberOrNull(holder.pct) ?? 0),
+    0
+  );
 
   const insiderHolders = holders.filter(
     holder => holder.insider === true
   );
 
   const insidersPct = insiderHolders.reduce(
-    (sum, holder) => sum + (getNumber(holder.pct) ?? 0),
+    (sum, holder) =>
+      sum + (numberOrNull(holder.pct) ?? 0),
     0
   );
 
+  const insiderNetworksVerified =
+    Array.isArray(report.insiderNetworks);
+
   if (top10Pct >= LIMITS.top10Pct) {
     reasons.push(
-      `TOP 10 holderów posiada ${top10Pct.toFixed(2)}% podaży`
+      `TOP 10 posiada ${top10Pct.toFixed(2)}% podaży`
     );
   }
 
   if (insidersPct >= LIMITS.insidersPct) {
     reasons.push(
-      `Insiderzy posiadają ${insidersPct.toFixed(2)}% podaży`
+      `Oznaczeni insiderzy posiadają ${insidersPct.toFixed(2)}%`
     );
   }
 
-  const insiderNetworksVerified =
-    Array.isArray(report.insiderNetworks);
-
   if (!insiderNetworksVerified) {
-    reasons.push("Niezweryfikowane sieci insiderów");
+    reasons.push("Sieci insiderów nie zostały zweryfikowane");
   }
 
-  // Nie zakładamy, że brak danych oznacza 0% bundlerów.
-  // Nie mamy potwierdzonego pola bundler share w tym API.
+  // RugCheck report nie potwierdza udziału bundlerów.
+  // Nie przypisujemy im wartości 0%.
   const bundlersPct = null;
 
   reasons.push("Brak potwierdzonych danych o bundlerach");
 
   return {
-    verified:
-      insiderNetworksVerified &&
-      false, // Bundler verification is not currently available.
-
+    verified: false,
     top10Pct: Number(top10Pct.toFixed(2)),
     insidersPct: Number(insidersPct.toFixed(2)),
     bundlersPct,
@@ -128,10 +204,7 @@ function analyzeSecurity(report) {
 }
 
 async function analyzeToken(address) {
-  const [pairs, report] = await Promise.all([
-    getPairs(address),
-    getRugCheckReport(address)
-  ]);
+  const pairs = await getPairs(address);
 
   if (!pairs.length) {
     throw new Error("No trading pairs found");
@@ -141,8 +214,8 @@ async function analyzeToken(address) {
     .filter(p => p.liquidity?.usd != null)
     .sort(
       (a, b) =>
-        (Number(b.liquidity?.usd) || 0) -
-        (Number(a.liquidity?.usd) || 0)
+        Number(b.liquidity?.usd || 0) -
+        Number(a.liquidity?.usd || 0)
     )[0];
 
   if (!pair) {
@@ -151,20 +224,93 @@ async function analyzeToken(address) {
 
   const liquidity = Number(pair.liquidity?.usd || 0);
   const volume5m = Number(pair.volume?.m5 || 0);
-  const volume24h = getNumber(pair.volume?.h24);
+  const volume24h = numberOrNull(pair.volume?.h24);
   const marketCap = Number(pair.marketCap || pair.fdv || 0);
+
   const buys = Number(pair.txns?.m5?.buys || 0);
   const sells = Number(pair.txns?.m5?.sells || 0);
   const transactions = buys + sells;
+
   const change = Number(pair.priceChange?.m5 || 0);
 
   const ageMinutes = pair.pairCreatedAt
     ? (Date.now() - pair.pairCreatedAt) / 60000
     : null;
 
-  const security = analyzeSecurity(report);
+  let report = null;
+  let rugCheckError = null;
 
-  const reasons = [...security.reasons];
+  try {
+    report = await getRugCheckReport(address);
+  } catch (error) {
+    rugCheckError = error.message;
+  }
+
+  const security = analyzeSecurity(report);
+  const failures = [];
+  const warnings = [...security.reasons];
+
+  if (liquidity < LIMITS.liquidity) {
+    failures.push("Płynność poniżej 5000 USD");
+  }
+
+  if (volume5m < LIMITS.volume5m) {
+    failures.push("Wolumen 5m poniżej 2800 USD");
+  }
+
+  if (marketCap < LIMITS.marketCap) {
+    failures.push("Market Cap poniżej 5900 USD");
+  }
+
+  if (transactions < LIMITS.transactions5m) {
+    failures.push("Mniej niż 60 transakcji w 5 minut");
+  }
+
+  if (change <= LIMITS.minChange5m) {
+    failures.push("Zmiana ceny 5m wynosi -30% lub mniej");
+  }
+
+  if (change > LIMITS.maxChange5m) {
+    failures.push("Zmiana ceny 5m przekracza 40%");
+  }
+
+  if (
+    ageMinutes === null ||
+    ageMinutes < 0 ||
+    ageMinutes > LIMITS.maxAgeMinutes
+  ) {
+    failures.push("Token poza oknem ostatnich 60 minut");
+  }
+
+  if (volume24h === null) {
+    failures.push("Brak danych o wolumenie 24h");
+  } else if (volume24h < marketCap) {
+    failures.push("Wolumen 24h niższy niż Market Cap");
+  }
+
+  if (security.top10Pct === null) {
+    warnings.push("Nie można zweryfikować TOP 10");
+  } else if (security.top10Pct >= LIMITS.top10Pct) {
+    failures.push("TOP 10 holderów osiąga co najmniej 30%");
+  }
+
+  if (security.insidersPct >= LIMITS.insidersPct) {
+    failures.push("Insiderzy osiągają co najmniej 10%");
+  }
+
+  if (!security.insiderNetworksVerified) {
+    warnings.push("Niezweryfikowane sieci insiderów");
+  }
+
+  if (security.bundlersPct === null) {
+    warnings.push("Niezweryfikowany udział bundlerów");
+  } else if (security.bundlersPct >= LIMITS.bundlersPct) {
+    failures.push("Bundlerzy osiągają co najmniej 20%");
+  }
+
+  if (rugCheckError) {
+    warnings.push(`RugCheck error: ${rugCheckError}`);
+  }
 
   let score = 0;
 
@@ -175,97 +321,35 @@ async function analyzeToken(address) {
   if (buys > sells) score += 15;
   if (change > 0 && change <= LIMITS.maxChange5m) score += 15;
 
-  const hardFailures = [];
-
-  if (liquidity < LIMITS.liquidity) {
-    hardFailures.push("Płynność poniżej 5000 USD");
-  }
-
-  if (volume5m < LIMITS.volume5m) {
-    hardFailures.push("Wolumen 5m poniżej 2800 USD");
-  }
-
-  if (marketCap < LIMITS.marketCap) {
-    hardFailures.push("Market Cap poniżej 5900 USD");
-  }
-
-  if (transactions < LIMITS.transactions5m) {
-    hardFailures.push("Mniej niż 60 transakcji w 5 minut");
-  }
-
-  if (change <= LIMITS.minChange5m) {
-    hardFailures.push("Zmiana ceny 5m zbyt mocno ujemna");
-  }
-
-  if (change > LIMITS.maxChange5m) {
-    hardFailures.push("Token wzrósł ponad 40% w 5 minut");
-  }
-
-  if (ageMinutes === null || ageMinutes < 0 ||
-      ageMinutes > LIMITS.maxAgeMinutes) {
-    hardFailures.push("Token poza oknem ostatnich 60 minut");
-  }
-
-  if (volume24h === null) {
-    hardFailures.push("Brak danych o wolumenie 24h");
-  } else if (volume24h < marketCap) {
-    hardFailures.push("Wolumen 24h niższy niż Market Cap");
-  }
-
-  if (security.top10Pct === null) {
-    hardFailures.push("Niezweryfikowane TOP 10 holderów");
-  } else if (security.top10Pct >= LIMITS.top10Pct) {
-    hardFailures.push("TOP 10 holderów przekracza 30%");
-  }
-
-  if (security.insidersPct >= LIMITS.insidersPct) {
-    hardFailures.push("Insiderzy przekraczają 10%");
-  }
-
-  if (!security.insiderNetworksVerified) {
-    hardFailures.push("Niezweryfikowane sieci insiderów");
-  }
-
-  // Brak danych o bundlerach blokuje BUY.
-  if (security.bundlersPct === null) {
-    hardFailures.push("Niezweryfikowany udział bundlerów");
-  } else if (security.bundlersPct >= LIMITS.bundlersPct) {
-    hardFailures.push("Bundlerzy posiadają co najmniej 20%");
-  }
-
-  const securityVerified =
-    security.verified &&
+  const securityComplete =
     security.top10Pct !== null &&
     security.insiderNetworksVerified &&
-    security.bundlersPct !== null;
+    security.bundlersPct !== null &&
+    security.verified;
 
-  let signal = "AVOID";
+  let signal = "WATCH";
 
   if (
-    security.top10Pct !== null &&
-    security.top10Pct < LIMITS.top10Pct &&
-    security.insidersPct < LIMITS.insidersPct &&
-    hardFailures.length === 0 &&
-    securityVerified &&
-    score >= 60
-  ) {
-    signal = "BUY";
-  } else if (
-    hardFailures.length > 0 &&
-    !hardFailures.some(reason =>
-      reason.includes("przekracza") ||
-      reason.includes("posiada co najmniej") ||
-      reason.includes("niższy niż Market Cap") ||
-      reason.includes("poniżej") ||
-      reason.includes("ponad 40%") ||
-      reason.includes("zbyt mocno ujemna")
+    failures.length > 0 &&
+    (
+      failures.some(reason =>
+        reason.includes("osiąga co najmniej") ||
+        reason.includes("przekracza") ||
+        reason.includes("niższy niż Market Cap") ||
+        reason.includes("wynosi -30%") ||
+        reason.includes("przekracza 40%")
+      )
     )
   ) {
+    signal = "AVOID";
+  } else if (
+    failures.length > 0 ||
+    warnings.length > 0 ||
+    !securityComplete
+  ) {
     signal = "WATCH";
-  }
-
-  if (hardFailures.length > 0) {
-    reasons.push(...hardFailures);
+  } else if (score >= 60) {
+    signal = "BUY";
   }
 
   return {
@@ -290,10 +374,11 @@ async function analyzeToken(address) {
         ? null
         : Number(ageMinutes.toFixed(1)),
     security,
-    securityVerified,
+    securityComplete,
     score,
     signal,
-    reasons: [...new Set(reasons)]
+    failures,
+    warnings
   };
 }
 
@@ -321,14 +406,14 @@ function getAddress(token) {
 function createServer() {
   const server = new McpServer({
     name: "solana-claude-scanner",
-    version: "2.0.0"
+    version: "2.1.0"
   });
 
   server.registerTool(
     "analyze_token",
     {
       description:
-        "Analyze a Solana token using DexScreener and RugCheck security data",
+        "Analyze a Solana token using DexScreener and RugCheck",
       inputSchema: {
         address: z.string().min(32)
       }
@@ -359,7 +444,7 @@ function createServer() {
     "get_latest_solana_tokens",
     {
       description:
-        "Scan recent Solana tokens, analyze security and rank candidates",
+        "Scan recent Solana tokens with rate limiting and security checks",
       inputSchema: {}
     },
     async () => {
@@ -381,8 +466,12 @@ function createServer() {
             const address = getAddress(token);
 
             if (chain === "solana" && address) {
-              unique.set(address.toLowerCase(), address);
-              added++;
+              const key = address.toLowerCase();
+
+              if (!unique.has(key)) {
+                unique.set(key, address);
+                added++;
+              }
             }
           }
 
@@ -390,7 +479,7 @@ function createServer() {
             source: url,
             status: "OK",
             records: tokens.length,
-            solanaTokens: added
+            newSolanaTokens: added
           });
         } catch (error) {
           diagnostics.push({
@@ -401,51 +490,76 @@ function createServer() {
         }
       }
 
-      const candidates = [...unique.values()].slice(0, 40);
+      const candidates = [
+        ...unique.values()
+      ].slice(0, MAX_CANDIDATES);
+
       const results = [];
 
-      for (let i = 0; i < candidates.length; i += 5) {
-        const batch = candidates.slice(i, i + 5);
+      // Analizy kolejno, bez równoczesnego wysyłania wielu żądań.
+      for (const address of candidates) {
+        try {
+          const result = await analyzeToken(address);
 
-        const analyzed = await Promise.all(
-          batch.map(async address => {
-            try {
-              return await analyzeToken(address);
-            } catch (error) {
-              return {
-                address,
-                signal: "WATCH",
-                error: error.message,
-                reasons: ["Nie udało się zweryfikować tokena"]
-              };
-            }
-          })
-        );
-
-        results.push(...analyzed);
+          if (
+            result.ageMinutes !== null &&
+            result.ageMinutes >= 0 &&
+            result.ageMinutes <= LIMITS.maxAgeMinutes
+          ) {
+            results.push(result);
+          }
+        } catch (error) {
+          results.push({
+            address,
+            signal: "WATCH",
+            score: 0,
+            error: error.message,
+            failures: [],
+            warnings: [
+              "Nie udało się w pełni zweryfikować tokena"
+            ]
+          });
+        }
       }
 
-      results.sort((a, b) => {
-        const order = { BUY: 0, WATCH: 1, AVOID: 2 };
-        return (
-          (order[a.signal] ?? 3) - (order[b.signal] ?? 3) ||
-          (b.score || 0) - (a.score || 0)
-        );
-      });
+      const order = {
+        BUY: 0,
+        WATCH: 1,
+        AVOID: 2
+      };
+
+      results.sort((a, b) =>
+        (order[a.signal] ?? 3) -
+        (order[b.signal] ?? 3) ||
+        (b.score || 0) - (a.score || 0)
+      );
 
       return {
         content: [{
           type: "text",
           text: JSON.stringify({
+            version: "2.1.0",
             sources: SOURCES.length,
             diagnostics,
             scanned: candidates.length,
             found: results.length,
             timeframe: "last 60 minutes",
-            securityRules: LIMITS,
-            buySignals: results.filter(r => r.signal === "BUY").length,
-            watchSignals: results.filter(r => r.signal === "WATCH").length,
-            avoidSignals: results.filter(r => r.signal === "AVOID").length,
+            limits: LIMITS,
+            rateLimitProtection: {
+              enabled: true,
+              requestDelayMs: REQUEST_DELAY_MS,
+              retries: MAX_RETRIES,
+              maxCandidates: MAX_CANDIDATES
+            },
+            buySignals: results.filter(
+              r => r.signal === "BUY"
+            ).length,
+            watchSignals: results.filter(
+              r => r.signal === "WATCH"
+            ).length,
+            avoidSignals: results.filter(
+              r => r.signal === "AVOID"
+            ).length,
             top10: results.slice(0, 10)
           }, null, 2)
         }]
